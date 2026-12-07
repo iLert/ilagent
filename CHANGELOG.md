@@ -1,6 +1,6 @@
 # ilagent CHANGELOG
 
-## YYYY-MM-DD, Version 0.12.0
+## 2026-12-04, Version 0.12.0
 
 * added **pull connector** (`--pull_url`): polls an HTTP endpoint on a timer (`--pull_interval`, default 60, range 10–3600) and maps each returned record to an ilert event, for APIs that offer no webhooks such as Sophos Central. Events land in the same SQLite queue as MQTT/Kafka events and keep its retry and offline buffering
 * `--pull_items_path` locates the record array in the response; a path missing from the response fails the cycle, so an API error body cannot pass as an empty poll
@@ -13,6 +13,10 @@
 * `/ready` reports pull connector health when `--port` is used alongside `--pull_url`
 * `--pull_url` is rejected together with `--mqtt_host`, `--kafka_brokers` or `--edge_mode`
 * `DaemonContext` gained a `pull_probe` field and `ILConfig` gained `pull_*` fields; only relevant to code that builds them as struct literals
+* updated dependencies to resolve security advisories: actix-web 4.20, rusqlite 0.43 (bundled SQLite), rdkafka 0.40 (librdkafka 2.16), rustls 0.23.46, reqwest 0.13.5, tokio 1.54, testcontainers 0.28 and others
+* dropped unused actix-web features (cookies, http2, websockets); the HTTP server only ever spoke HTTP/1.x, so behavior is unchanged
+* replaced the unmaintained `rustls-pemfile` with the PEM parser built into rustls for MQTT TLS certificates and keys; PKCS#8, PKCS#1 (RSA) and SEC1 (EC) client keys keep working, now covered by mTLS integration tests against a real broker
+* docker image now builds with Rust 1.100
 
 ## 2026-06-11, Version 0.11.0
 

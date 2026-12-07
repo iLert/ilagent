@@ -1,13 +1,16 @@
+mod common;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use ilert::ilert::ILert;
 use rdkafka::config::ClientConfig;
+use rdkafka::producer::{BaseProducer, Producer};
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use tempfile::NamedTempFile;
-use testcontainers::core::{ExecCommand, IntoContainerPort, WaitFor};
-use testcontainers::{GenericImage, ImageExt, runners::AsyncRunner};
+use testcontainers::core::{IntoContainerPort, WaitFor};
+use testcontainers::{ContainerAsync, GenericImage, ImageExt, runners::AsyncRunner};
 use tokio::sync::Mutex;
 use wiremock::matchers::{method, path_regex};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -58,28 +61,66 @@ async fn start_kafka_with_topics(
         .await
         .expect("Failed to start Kafka container — is Docker running?");
 
-    for topic in topics {
-        container
-            .exec(ExecCommand::new([
-                "/opt/kafka/bin/kafka-topics.sh",
-                "--bootstrap-server",
-                "localhost:9092",
-                "--create",
-                "--topic",
-                topic,
-                "--partitions",
-                "1",
-                "--replication-factor",
-                "1",
-            ]))
-            .await
-            .unwrap();
-    }
-
-    // brief pause for topic metadata to propagate
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // Created from the host: inside the container the broker's advertised
+    // listener (127.0.0.1:<mapped port>) is unreachable, so kafka-topics.sh
+    // there can never complete.
+    common::create_topics(&format!("127.0.0.1:{}", host_port), topics).await;
+    wait_for_topic_leaders(&format!("127.0.0.1:{}", host_port), topics).await;
 
     (container, host_port)
+}
+
+/// Waits until the broker reports a leader for every partition of `topics`, so
+/// the first produce does not race topic creation.
+async fn wait_for_topic_leaders(broker: &str, topics: &[&str]) {
+    let broker = broker.to_string();
+    let topics: Vec<String> = topics.iter().map(|t| t.to_string()).collect();
+    tokio::task::spawn_blocking(move || {
+        let client: BaseProducer = ClientConfig::new()
+            .set("bootstrap.servers", &broker)
+            .create()
+            .expect("metadata client creation failed");
+        let started = std::time::Instant::now();
+        let ready = |topic: &str| {
+            client
+                .client()
+                .fetch_metadata(Some(topic), Duration::from_secs(2))
+                .ok()
+                .and_then(|md| {
+                    md.topics().first().map(|t| {
+                        t.error().is_none()
+                            && !t.partitions().is_empty()
+                            && t.partitions().iter().all(|p| p.leader() >= 0)
+                    })
+                })
+                .unwrap_or(false)
+        };
+        while !topics.iter().all(|t| ready(t)) {
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "kafka topics {:?} never got a partition leader",
+                topics
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// Runs the consumer job together with the broker it consumes from. The tuple
+/// drops in field order, so the consumer always closes before the broker is
+/// stopped, whether the test passes, fails or the runtime cancels the task.
+/// Closing a consumer against an already stopped broker can block forever
+/// inside librdkafka and hang the whole test binary.
+fn spawn_consumer(
+    container: ContainerAsync<GenericImage>,
+    ctx: Arc<DaemonContext>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut job = (Box::pin(run_kafka_job(ctx)), container);
+        (&mut job.0).await;
+    })
 }
 
 fn kafka_daemon_ctx(
@@ -176,7 +217,7 @@ async fn produce_until_attempts(
 
 #[tokio::test]
 async fn kafka_event_delivered_to_ilert() {
-    let (_container, port) = start_kafka().await;
+    let (container, port) = start_kafka().await;
     let broker = format!("127.0.0.1:{}", port);
     let mock_server = MockServer::start().await;
     let attempts = Arc::new(AtomicUsize::new(0));
@@ -199,9 +240,7 @@ async fn kafka_event_delivered_to_ilert() {
     let daemon_ctx = kafka_daemon_ctx(&broker, &db_path, ilert_client, None);
     let ctx_clone = daemon_ctx.clone();
 
-    let _consumer = tokio::spawn(async move {
-        run_kafka_job(ctx_clone).await;
-    });
+    let _consumer = spawn_consumer(container, ctx_clone);
 
     produce_until_attempts(
         &broker,
@@ -226,7 +265,7 @@ async fn kafka_event_delivered_to_ilert() {
 
 #[tokio::test]
 async fn kafka_heartbeat_delivered() {
-    let (_container, port) = start_kafka().await;
+    let (container, port) = start_kafka().await;
     let broker = format!("127.0.0.1:{}", port);
     let mock_server = MockServer::start().await;
     let attempts = Arc::new(AtomicUsize::new(0));
@@ -250,9 +289,7 @@ async fn kafka_heartbeat_delivered() {
     let daemon_ctx = kafka_daemon_ctx(&broker, &db_path, ilert_client, None);
     let ctx_clone = daemon_ctx.clone();
 
-    let _consumer = tokio::spawn(async move {
-        run_kafka_job(ctx_clone).await;
-    });
+    let _consumer = spawn_consumer(container, ctx_clone);
 
     produce_until_attempts(
         &broker,
@@ -270,7 +307,7 @@ async fn kafka_heartbeat_delivered() {
 
 #[tokio::test]
 async fn kafka_invalid_json_committed_without_crash() {
-    let (_container, port) = start_kafka().await;
+    let (container, port) = start_kafka().await;
     let broker = format!("127.0.0.1:{}", port);
     let mock_server = MockServer::start().await;
     let attempts = Arc::new(AtomicUsize::new(0));
@@ -293,9 +330,7 @@ async fn kafka_invalid_json_committed_without_crash() {
     let daemon_ctx = kafka_daemon_ctx(&broker, &db_path, ilert_client, None);
     let ctx_clone = daemon_ctx.clone();
 
-    let _consumer = tokio::spawn(async move {
-        run_kafka_job(ctx_clone).await;
-    });
+    let _consumer = spawn_consumer(container, ctx_clone);
 
     // first, warm up the consumer with garbage + valid messages
     // the retry-produce loop handles the consumer group rebalance delay
@@ -325,7 +360,7 @@ async fn kafka_invalid_json_committed_without_crash() {
 
 #[tokio::test]
 async fn kafka_multiple_events_all_delivered() {
-    let (_container, port) = start_kafka().await;
+    let (container, port) = start_kafka().await;
     let broker = format!("127.0.0.1:{}", port);
     let mock_server = MockServer::start().await;
     let attempts = Arc::new(AtomicUsize::new(0));
@@ -348,9 +383,7 @@ async fn kafka_multiple_events_all_delivered() {
     let daemon_ctx = kafka_daemon_ctx(&broker, &db_path, ilert_client, None);
     let ctx_clone = daemon_ctx.clone();
 
-    let _consumer = tokio::spawn(async move {
-        run_kafka_job(ctx_clone).await;
-    });
+    let _consumer = spawn_consumer(container, ctx_clone);
 
     // warm up the consumer with the first event
     produce_until_attempts(
@@ -383,7 +416,7 @@ async fn kafka_multiple_events_all_delivered() {
 
 #[tokio::test]
 async fn kafka_event_with_config_mappings() {
-    let (_container, port) = start_kafka().await;
+    let (container, port) = start_kafka().await;
     let broker = format!("127.0.0.1:{}", port);
     let mock_server = MockServer::start().await;
     let attempts = Arc::new(AtomicUsize::new(0));
@@ -435,9 +468,7 @@ async fn kafka_event_with_config_mappings() {
     });
     let ctx_clone = daemon_ctx.clone();
 
-    let _consumer = tokio::spawn(async move {
-        run_kafka_job(ctx_clone).await;
-    });
+    let _consumer = spawn_consumer(container, ctx_clone);
 
     produce_until_attempts(
         &broker,
@@ -464,7 +495,7 @@ async fn kafka_event_with_config_mappings() {
 
 #[tokio::test]
 async fn kafka_event_forward_payload() {
-    let (_container, port) = start_kafka().await;
+    let (container, port) = start_kafka().await;
     let broker = format!("127.0.0.1:{}", port);
     let mock_server = MockServer::start().await;
     let attempts = Arc::new(AtomicUsize::new(0));
@@ -515,9 +546,7 @@ async fn kafka_event_forward_payload() {
     });
     let ctx_clone = daemon_ctx.clone();
 
-    let _consumer = tokio::spawn(async move {
-        run_kafka_job(ctx_clone).await;
-    });
+    let _consumer = spawn_consumer(container, ctx_clone);
 
     let payload = r#"{
         "uuid": "a1b2c3",
@@ -562,7 +591,7 @@ async fn kafka_event_forward_payload() {
 
 #[tokio::test]
 async fn kafka_probe_becomes_ready() {
-    let (_container, port) = start_kafka().await;
+    let (container, port) = start_kafka().await;
     let broker = format!("127.0.0.1:{}", port);
 
     let tmp = NamedTempFile::new().unwrap();
@@ -573,9 +602,7 @@ async fn kafka_probe_becomes_ready() {
     let daemon_ctx = kafka_daemon_ctx(&broker, &db_path, ilert_client, Some(probe));
     let ctx_clone = daemon_ctx.clone();
 
-    let _consumer = tokio::spawn(async move {
-        run_kafka_job(ctx_clone).await;
-    });
+    let _consumer = spawn_consumer(container, ctx_clone);
 
     let started = std::time::Instant::now();
     let timeout = Duration::from_secs(30);
@@ -615,7 +642,7 @@ async fn kafka_probe_becomes_ready() {
 
 #[tokio::test]
 async fn kafka_graceful_shutdown() {
-    let (_container, port) = start_kafka().await;
+    let (container, port) = start_kafka().await;
     let broker = format!("127.0.0.1:{}", port);
 
     let tmp = NamedTempFile::new().unwrap();
@@ -625,9 +652,7 @@ async fn kafka_graceful_shutdown() {
     let daemon_ctx = kafka_daemon_ctx(&broker, &db_path, ilert_client, None);
     let ctx_clone = daemon_ctx.clone();
 
-    let consumer = tokio::spawn(async move {
-        run_kafka_job(ctx_clone).await;
-    });
+    let consumer = spawn_consumer(container, ctx_clone);
 
     tokio::time::sleep(Duration::from_secs(5)).await;
 
@@ -646,7 +671,7 @@ async fn kafka_graceful_shutdown() {
 
 #[tokio::test]
 async fn kafka_policy_delivered() {
-    let (_container, port) =
+    let (container, port) =
         start_kafka_with_topics(&["ilert-events", "ilert-heartbeats", "ilert-policies"]).await;
     let broker = format!("127.0.0.1:{}", port);
     let mock_server = MockServer::start().await;
@@ -713,9 +738,7 @@ async fn kafka_policy_delivered() {
     });
     let ctx_clone = daemon_ctx.clone();
 
-    let _consumer = tokio::spawn(async move {
-        run_kafka_job(ctx_clone).await;
-    });
+    let _consumer = spawn_consumer(container, ctx_clone);
 
     produce_until_attempts(
         &broker,
@@ -740,7 +763,7 @@ async fn kafka_policy_delivered() {
 /// body the SDK sends (parse_event_json + enrich_event + from_db + serialize).
 #[tokio::test]
 async fn kafka_event_with_labels_severity_routing_services() {
-    let (_container, port) = start_kafka().await;
+    let (container, port) = start_kafka().await;
     let broker = format!("127.0.0.1:{}", port);
     let mock_server = MockServer::start().await;
     let attempts = Arc::new(AtomicUsize::new(0));
@@ -791,9 +814,7 @@ async fn kafka_event_with_labels_severity_routing_services() {
     });
     let ctx_clone = daemon_ctx.clone();
 
-    let _consumer = tokio::spawn(async move {
-        run_kafka_job(ctx_clone).await;
-    });
+    let _consumer = spawn_consumer(container, ctx_clone);
 
     produce_until_attempts(
         &broker,
