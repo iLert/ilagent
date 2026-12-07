@@ -1,3 +1,5 @@
+mod common;
+
 use serde_json::json;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,7 +17,7 @@ use futures::StreamExt;
 use rdkafka::Message;
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{Consumer, StreamConsumer};
-use testcontainers::core::{ExecCommand, IntoContainerPort, WaitFor};
+use testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers::{GenericImage, ImageExt, runners::AsyncRunner};
 
 fn build_edge_config(poll_url: &str, delivery_url: &str, integration_key: &str) -> ILConfig {
@@ -1023,23 +1025,11 @@ async fn start_kafka_broker(topic: &str) -> (testcontainers::ContainerAsync<Gene
         .await
         .expect("Failed to start Kafka container");
 
-    container
-        .exec(ExecCommand::new([
-            "/opt/kafka/bin/kafka-topics.sh",
-            "--bootstrap-server",
-            "localhost:9092",
-            "--create",
-            "--topic",
-            topic,
-            "--partitions",
-            "1",
-            "--replication-factor",
-            "1",
-        ]))
-        .await
-        .unwrap();
+    // Created from the host: inside the container the broker's advertised
+    // listener (127.0.0.1:<mapped port>) is unreachable, so kafka-topics.sh
+    // there can never complete.
+    common::create_topics(&format!("127.0.0.1:{}", host_port), &[topic]).await;
 
-    tokio::time::sleep(Duration::from_secs(1)).await;
     (container, host_port)
 }
 

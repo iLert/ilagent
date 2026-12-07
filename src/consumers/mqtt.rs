@@ -8,6 +8,8 @@ use rumqttc::{
     TlsConfiguration, Transport,
 };
 use rustls::RootCertStore;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde_json::json;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -186,7 +188,7 @@ impl TlsMaterial {
 
     pub(crate) fn try_into_transport(self) -> Result<Transport, String> {
         let mut root_store = RootCertStore::empty();
-        let ca_certs: Vec<_> = rustls_pemfile::certs(&mut &self.ca[..])
+        let ca_certs: Vec<_> = CertificateDer::pem_slice_iter(&self.ca)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("Failed to parse CA certificate PEM: {}", e))?;
         if ca_certs.is_empty() {
@@ -205,15 +207,19 @@ impl TlsMaterial {
             .with_root_certificates(root_store);
 
         let client_config = if let Some((cert_bytes, key_bytes)) = self.client_auth {
-            let certs: Vec<_> = rustls_pemfile::certs(&mut &cert_bytes[..])
+            let certs: Vec<_> = CertificateDer::pem_slice_iter(&cert_bytes)
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| format!("Failed to parse client certificate PEM: {}", e))?;
             if certs.is_empty() {
                 return Err("Client certificate file contains no certificates".to_string());
             }
-            let key = rustls_pemfile::private_key(&mut &key_bytes[..])
-                .map_err(|e| format!("Failed to parse client key PEM: {}", e))?
-                .ok_or_else(|| "Client key file contains no private key".to_string())?;
+            let key = match PrivateKeyDer::from_pem_slice(&key_bytes) {
+                Ok(key) => key,
+                Err(rustls::pki_types::pem::Error::NoItemsFound) => {
+                    return Err("Client key file contains no private key".to_string());
+                }
+                Err(e) => return Err(format!("Failed to parse client key PEM: {}", e)),
+            };
             config_builder
                 .with_client_auth_cert(certs, key)
                 .map_err(|e| format!("Client certificate and key are incompatible: {}", e))?
@@ -1148,5 +1154,72 @@ mod tests {
 
         let material = TlsMaterial::try_load(&config).unwrap().unwrap();
         assert!(material.try_into_transport().is_ok());
+    }
+
+    fn client_auth_material(ca: &[u8], cert: &[u8], key: &[u8]) -> TlsMaterial {
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = dir.path().join("ca.pem");
+        let cert_path = dir.path().join("client.pem");
+        let key_path = dir.path().join("client.key");
+        std::fs::write(&ca_path, ca).unwrap();
+        std::fs::write(&cert_path, cert).unwrap();
+        std::fs::write(&key_path, key).unwrap();
+
+        let mut config = ILConfig::new();
+        config.mqtt_tls = true;
+        config.mqtt_ca_path = Some(ca_path.to_str().unwrap().to_string());
+        config.mqtt_client_cert_path = Some(cert_path.to_str().unwrap().to_string());
+        config.mqtt_client_key_path = Some(key_path.to_str().unwrap().to_string());
+        TlsMaterial::try_load(&config).unwrap().unwrap()
+    }
+
+    const CA_PEM: &[u8] = include_bytes!("../../tests/fixtures/ca.pem");
+    const CLIENT_PEM: &[u8] = include_bytes!("../../tests/fixtures/mtls/client-pkcs8.pem");
+    const CLIENT_KEY: &[u8] = include_bytes!("../../tests/fixtures/mtls/client-pkcs8.key");
+
+    #[test]
+    fn tls_ca_without_certificates_rejects() {
+        let material = client_auth_material(b"no pem blocks in here", CLIENT_PEM, CLIENT_KEY);
+        let err = material.try_into_transport().err().unwrap();
+        assert_eq!(err, "CA certificate file contains no certificates");
+    }
+
+    #[test]
+    fn tls_valid_client_cert_and_key_succeeds() {
+        let material = client_auth_material(CA_PEM, CLIENT_PEM, CLIENT_KEY);
+        assert!(material.try_into_transport().is_ok());
+    }
+
+    #[test]
+    fn tls_key_file_without_private_key_rejects() {
+        // a cert in the key slot is valid PEM but holds no private key
+        let material = client_auth_material(CA_PEM, CLIENT_PEM, CLIENT_PEM);
+        let err = material.try_into_transport().err().unwrap();
+        assert_eq!(err, "Client key file contains no private key");
+    }
+
+    #[test]
+    fn tls_malformed_private_key_rejects() {
+        let key = b"-----BEGIN PRIVATE KEY-----\n!!!not base64!!!\n-----END PRIVATE KEY-----\n";
+        let material = client_auth_material(CA_PEM, CLIENT_PEM, key);
+        let err = material.try_into_transport().err().unwrap();
+        assert!(err.starts_with("Failed to parse client key PEM"), "{}", err);
+    }
+
+    #[test]
+    fn tls_key_not_matching_client_cert_rejects() {
+        let other_key = b"-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgNbtUBuuphnD+A3JI
+IhRev2FKlnId7qCQtOTEGaIZr7ChRANCAAQR96YbSWKwO2+S0rG9qqOm2BNxZSRt
+nbJ5geUnYCBhITEdkuSkynwLhfNnlEShUJ6BtcALLv7GbLyfjDjxKwqk
+-----END PRIVATE KEY-----
+";
+        let material = client_auth_material(CA_PEM, CLIENT_PEM, other_key);
+        let err = material.try_into_transport().err().unwrap();
+        assert!(
+            err.starts_with("Client certificate and key are incompatible"),
+            "{}",
+            err
+        );
     }
 }
