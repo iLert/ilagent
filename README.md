@@ -44,6 +44,12 @@ cargo build --release
 curl -sL https://raw.githubusercontent.com/iLert/ilagent/master/install.sh | bash -
 ```
 
+The script verifies the download against the release's `SHA256SUMS` before installing it.
+
+### Prebuilt binaries
+
+Every [release](https://github.com/iLert/ilagent/releases) carries binaries for macOS (universal), Linux x86_64, Linux ARM64, Linux ARMv7 and Windows x86_64, plus a `SHA256SUMS` file.
+
 ## Documentation
 
 Full documentation is available at [docs.ilert.com](https://docs.ilert.com/developer-docs/rest-api/client-libraries/ilagent).
